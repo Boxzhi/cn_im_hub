@@ -17,3 +17,7 @@
 - For third-party agents, intake and dispatch do not run native intent recognition or merge distinct requests by content. Protocol ID deduplication, per-sender ordering, storage verification and no-replay protection are unchanged.
 - A previously persisted read-only request that is no longer eligible receives a resend notice, rather than being executed or forwarded to an action-capable agent. Quoted, voice and mixed messages cannot enter the fast lane.
 - Third-party Agent queries from the same sender can still wait behind a slow conversation. Safe independent execution would require an explicit Agent-supported contract; this change does not implement one.
+
+## Target directory failures
+
+Recording a known notification target is best-effort for inbound normal and fast workers. Ordinary errors and a cooperative 15-second deadline do not prevent an otherwise valid message from being processed. Task cancellation still propagates. Verified inbound queue persistence and no-replay safeguards are unchanged. A failed target update may leave the notification directory stale; no guarantee of storage recovery or exactly-once delivery is introduced.

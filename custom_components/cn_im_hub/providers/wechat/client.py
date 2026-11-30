@@ -72,6 +72,7 @@ _MAX_PENDING = 100
 _MAX_NORMAL_TASKS = 2
 _MAX_FAST_TASKS = 2
 _FAST_SEND_TIMEOUT = 15
+_TARGET_RECORD_TIMEOUT = 15
 _MESSAGE_TIMEOUT = 180
 _DEDUP_TTL = 86400
 _MAX_SEEN = 2048
@@ -623,6 +624,24 @@ class WeixinClient:
             _LOGGER.exception("Failed to process inbound media: %s", media.kind)
         return text or ""
 
+    async def _record_target_best_effort(self, sender: str) -> None:
+        """Directory metadata is not part of the verified inbound queue."""
+        if self._tracker is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._tracker.async_record(
+                    provider=PROVIDER_WECHAT, target=sender,
+                    target_type="user_id", display_name=sender,
+                ), timeout=_TARGET_RECORD_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            # Do not log the target, token or exception body.
+            _LOGGER.warning("Weixin target directory update failed; continuing message: %s",
+                            type(err).__name__)
+
     async def _handle_message(self, message: dict[str, Any]) -> None:
         from_user_id = str(message.get("from_user_id") or "").strip()
         if not from_user_id:
@@ -633,13 +652,7 @@ class WeixinClient:
             return
         if media:
             text = await self._process_inbound_media(media, text)
-        if self._tracker is not None:
-            await self._tracker.async_record(
-                provider=PROVIDER_WECHAT,
-                target=from_user_id,
-                target_type="user_id",
-                display_name=from_user_id,
-            )
+        await self._record_target_best_effort(from_user_id)
         command = parse_command(text)
         if command is None:
             return
@@ -1074,13 +1087,7 @@ class WeixinClient:
             token = str(entry["msg"].get("context_token") or "").strip() or self._context_tokens.get(sender)
             if not sender or not token:
                 return
-            if self._tracker is not None:
-                await asyncio.wait_for(
-                    self._tracker.async_record(
-                        provider=PROVIDER_WECHAT, target=sender,
-                        target_type="user_id", display_name=sender,
-                    ), timeout=_FAST_SEND_TIMEOUT,
-                )
+            await self._record_target_best_effort(sender)
             try:
                 if not self._fast_allowed() or self._query_text_key(entry["msg"]) is None:
                     # A coalesced request must not be promoted to an action-capable agent.

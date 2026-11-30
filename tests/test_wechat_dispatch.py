@@ -6,6 +6,7 @@ python -m unittest discover -s tests -p test_wechat_dispatch.py
 """
 import ast
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -15,20 +16,22 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "custom_components/cn_im_hub/providers/wechat/client.py"
 tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
 original = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "WeixinClient")
-names = {"start", "stop", "_message_key", "_prune_seen", "_remember_context", "_enqueue_batch",
+names = {"start", "stop", "_message_key", "_handle_message", "_record_target_best_effort", "_prune_seen", "_remember_context", "_enqueue_batch",
          "_verify_disk", "_persist_locked", "_async_save_state", "_accept_batch",
          "_mark_running", "_finish_entry", "_run_normal", "_fast_done", "_dispatch_pending",
          "_fast_allowed", "_try_recognize", "_query_text_key", "_open_query_keys", "_classify_batch", "_run_fast"}
 methods = [node for node in original.body if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef) and node.name in names]
 cls = ast.ClassDef(name="Dispatch", bases=[], keywords=[], body=methods, decorator_list=[])
 module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
-ns = dict(asyncio=asyncio, copy=copy, json=json, time=time, Any=Any, _LOGGER=logging.getLogger(__name__),
+ns = dict(asyncio=asyncio, contextlib=contextlib, copy=copy, json=json, time=time, Any=Any, _LOGGER=logging.getLogger(__name__),
           _DEDUP_TTL=86400, _MAX_SEEN=2048, _MAX_NORMAL_TASKS=2, _MAX_FAST_TASKS=2,
           _MESSAGE_TIMEOUT=180, _QUERY_TIMEOUT=5, _FAST_SEND_TIMEOUT=15,
+          _TARGET_RECORD_TIMEOUT=15, _CONVERSATION_TIMEOUT=120,
           FastQuery=Any, PROVIDER_WECHAT="wechat")
 exec(compile(module, str(SOURCE), "exec"), ns)
 Dispatch = ns["Dispatch"]
@@ -79,6 +82,7 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         d._task = None
         d._dispatch_task = None
         d._account_id = "test"
+        d._tracker = None
         d._conversation_agent_id = "conversation.home_assistant"
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -502,6 +506,74 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.d._fast_allowed())
         self.d._conversation_agent_id = "conversation.home_assistant"
         self.assertTrue(self.d._fast_allowed())
+
+    async def test_target_directory_failure_normal_worker_still_executes_once(self):
+        d = self.d
+        d._conversation_agent_id = "conversation.custom"
+        d._base_url = d._token = "test"
+        d._handle_message = Dispatch._handle_message.__get__(d)
+        async def fail_record(**kwargs):
+            raise OSError("private target metadata")
+        d._tracker = SimpleNamespace(async_record=fail_record)
+        async def noop(*args, **kwargs):
+            pass
+        d._typing_keepalive = d._run_live_progress_bridge = d._set_typing = noop
+        async def execute(hass, command, **kwargs):
+            self.started.append(command)
+            return "normal reply"
+        async def send(hass, **kwargs):
+            self.replies.append(kwargs["text"])
+        class Text:
+            def __init__(self, text):
+                self.text = text
+        with patch.dict(ns, {
+            "extract_text_body": lambda m: m["text"], "extract_inbound_media": lambda m: None,
+            "parse_command": lambda text: text, "execute_command": execute,
+            "build_wechat_prompt": lambda: "", "parse_reply_segments": lambda reply: [Text(reply)],
+            "TextSegment": Text, "async_send_weixin_text": send,
+        }), self.assertLogs(ns["_LOGGER"], level="WARNING") as logs:
+            await self.enqueue(msg(1, "normal"))
+            await self.until(lambda: self.replies == ["normal reply"] and not d._normal_tasks)
+            await self.enqueue(msg(1, "normal"))
+        self.assertEqual(self.started, ["normal"])
+        self.assertFalse(d._pending)
+        self.assertIn("target directory update failed", "\n".join(logs.output))
+        self.assertNotIn("private target metadata", "\n".join(logs.output))
+
+    async def test_target_directory_failure_fast_worker_still_executes_once(self):
+        d = self.d
+        d._run_fast = Dispatch._run_fast.__get__(d)
+        d._base_url = d._token = "test"
+        async def fail_record(**kwargs):
+            raise OSError("disk")
+        d._tracker = SimpleNamespace(async_record=fail_record)
+        async def execute(hass, query):
+            self.started.append(query)
+            return "fast reply"
+        async def send(hass, **kwargs):
+            self.replies.append(kwargs["text"])
+        with patch.dict(ns, {"execute_fast_query": execute, "async_send_weixin_text": send}):
+            await self.enqueue(msg(1, "fastwater"))
+            await self.until(lambda: self.replies == ["fast reply"] and not d._fast_tasks)
+            await self.enqueue(msg(1, "fastwater"))
+        self.assertEqual(self.started, ["fastwater"])
+        self.assertFalse(d._pending)
+
+    async def test_target_record_timeout_and_cancellation(self):
+        d = self.d
+        entered = asyncio.Event()
+        async def stall(**kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+        d._tracker = SimpleNamespace(async_record=stall)
+        with patch.dict(ns, {"_TARGET_RECORD_TIMEOUT": 0.01}):
+            await asyncio.wait_for(d._record_target_best_effort("a"), timeout=1)
+        entered.clear()
+        task = asyncio.create_task(d._record_target_best_effort("a"))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
 
 if __name__ == "__main__":
