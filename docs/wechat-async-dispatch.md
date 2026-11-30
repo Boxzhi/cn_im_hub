@@ -17,3 +17,7 @@
 - For third-party agents, intake and dispatch do not run native intent recognition or merge distinct requests by content. Protocol ID deduplication, per-sender ordering, storage verification and no-replay protection are unchanged.
 - A previously persisted read-only request that is no longer eligible receives a resend notice, rather than being executed or forwarded to an action-capable agent. Quoted, voice and mixed messages cannot enter the fast lane.
 - Third-party Agent queries from the same sender can still wait behind a slow conversation. Safe independent execution would require an explicit Agent-supported contract; this change does not implement one.
+
+## Temporary ordering diagnostic (debug branch only)
+
+Enable DEBUG for `custom_components.cn_im_hub.providers.wechat.client`. Filter `Weixin order_trace` for batch receive/index, enqueue position/ordinal, persistence, dispatch, agent call/return, text send acknowledgement and completion. Trace, sender and protocol aliases are keyed ephemeral digests; no raw IDs, tokens or bodies are emitted by these added logs. Numeric protocol time/sequence fields are reported only if present, without assuming their ordering semantics. Aliases are not stable across reloads; the diagnostic does not change storage, routing or scheduling. Text acknowledgement means the send API returned successfully, not confirmation of display on the phone. Existing logger output is unchanged.

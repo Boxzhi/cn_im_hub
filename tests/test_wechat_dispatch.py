@@ -7,6 +7,8 @@ python -m unittest discover -s tests -p test_wechat_dispatch.py
 import ast
 import asyncio
 import copy
+import hashlib
+import secrets
 import json
 import logging
 from pathlib import Path
@@ -19,14 +21,14 @@ from typing import Any
 SOURCE = Path(__file__).resolve().parents[1] / "custom_components/cn_im_hub/providers/wechat/client.py"
 tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
 original = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "WeixinClient")
-names = {"start", "stop", "_message_key", "_prune_seen", "_remember_context", "_enqueue_batch",
+names = {"start", "stop", "_message_key", "_trace_message", "_prune_seen", "_remember_context", "_enqueue_batch",
          "_verify_disk", "_persist_locked", "_async_save_state", "_accept_batch",
          "_mark_running", "_finish_entry", "_run_normal", "_fast_done", "_dispatch_pending",
          "_fast_allowed", "_try_recognize", "_query_text_key", "_open_query_keys", "_classify_batch", "_run_fast"}
 methods = [node for node in original.body if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef) and node.name in names]
 cls = ast.ClassDef(name="Dispatch", bases=[], keywords=[], body=methods, decorator_list=[])
 module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
-ns = dict(asyncio=asyncio, copy=copy, json=json, time=time, Any=Any, _LOGGER=logging.getLogger(__name__),
+ns = dict(asyncio=asyncio, copy=copy, json=json, time=time, Any=Any, hashlib=hashlib, logging=logging, _LOGGER=logging.getLogger(__name__),
           _DEDUP_TTL=86400, _MAX_SEEN=2048, _MAX_NORMAL_TASKS=2, _MAX_FAST_TASKS=2,
           _MESSAGE_TIMEOUT=180, _QUERY_TIMEOUT=5, _FAST_SEND_TIMEOUT=15,
           FastQuery=Any, PROVIDER_WECHAT="wechat")
@@ -69,6 +71,9 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         self.d = d = Dispatch()
         d._pending = []
         d._seen = {}
+        d._trace_key = secrets.token_bytes(16)
+        d._trace_batch = 0
+        d._trace_enqueue = 0
         d._context_tokens = {}
         d._sync_buf = "cursor"
         d._state_lock = asyncio.Lock()
@@ -502,6 +507,44 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.d._fast_allowed())
         self.d._conversation_agent_id = "conversation.home_assistant"
         self.assertTrue(self.d._fast_allowed())
+
+    async def test_order_trace_correlates_receive_enqueue_dispatch_completion(self):
+        d = self.d
+        d._conversation_agent_id = "conversation.custom"
+        a = msg(1001, "PRIVATE_BODY", "PRIVATE_SENDER")
+        b = msg(1002, "PRIVATE_BODY", "PRIVATE_SENDER")
+        a["context_token"] = "PRIVATE_TOKEN"
+        a["create_time_ms"] = 1796028000123
+        b["create_time_ms"] = 1796028000456
+        with self.assertLogs(ns["_LOGGER"], level="DEBUG") as logs:
+            await self.enqueue(a, b)
+            await self.until(lambda: len(self.replies) == 2 and not d._normal_tasks)
+        lines = [line for line in logs.output if "order_trace" in line]
+        self.assertEqual(self.replies, ["PRIVATE_BODY", "PRIVATE_BODY"])
+        joined = "\n".join(lines)
+        for secret in ("PRIVATE_BODY", "PRIVATE_SENDER", "PRIVATE_TOKEN"):
+            self.assertNotIn(secret, joined)
+        self.assertIn("1796028000123", joined)
+        received = [line.split(" trace=")[1].split()[0] for line in lines if "phase=receive " in line]
+        self.assertEqual(len(set(received)), 2)
+        for phase in ("enqueue", "dispatch", "complete"):
+            ids = [line.split(" trace=")[1].split()[0] for line in lines if f"phase={phase} " in line]
+            self.assertEqual(ids, received)
+        self.assertTrue(all("trace" not in entry for snapshot in d._store.writes for entry in snapshot["pending"]))
+
+    async def test_order_trace_duplicate_and_missing_id_do_not_change_dispatch(self):
+        d = self.d
+        d._conversation_agent_id = "conversation.custom"
+        a = msg(1001, "normal")
+        b = msg(1002, "normal")
+        b.pop("message_id")
+        with self.assertLogs(ns["_LOGGER"], level="DEBUG") as logs:
+            await self.enqueue(a, copy.deepcopy(a), b)
+            await self.until(lambda: len(self.replies) == 2 and not d._normal_tasks)
+        self.assertEqual(self.started, ["normal", "normal"])
+        self.assertEqual(sum("phase=duplicate " in line for line in logs.output), 1)
+        self.assertEqual(sum("phase=receive " in line for line in logs.output), 3)
+        self.assertEqual(sum("phase=enqueue " in line for line in logs.output), 2)
 
 
 if __name__ == "__main__":

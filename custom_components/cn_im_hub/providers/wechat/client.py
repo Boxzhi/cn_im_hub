@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import hashlib
+import secrets
 import json
 import logging
 import time
@@ -231,6 +233,9 @@ class WeixinClient:
         self._sync_buf = ""
         self._pending: list[dict[str, Any]] = []
         self._seen: dict[str, float] = {}
+        self._trace_key = secrets.token_bytes(16)
+        self._trace_batch = 0
+        self._trace_enqueue = 0
         self._state_lock = asyncio.Lock()
         self._dispatch_event = asyncio.Event()
         self._dispatch_task: asyncio.Task[None] | None = None
@@ -278,6 +283,7 @@ class WeixinClient:
                 if entry.get("read_only") is True:
                     recovered["read_only"] = True
                 self._pending.append(recovered)
+                self._trace_message("recovered", recovered["msg"], queue_pos=len(self._pending))
                 # Stored context_tokens already contains the newest token.
                 # Do not overwrite it with an older queued message.
         self._stopping = False
@@ -659,6 +665,7 @@ class WeixinClient:
         )
         try:
             try:
+                self._trace_message("agent_start", message)
                 reply = await asyncio.wait_for(
                     execute_command(
                         self._hass,
@@ -670,7 +677,9 @@ class WeixinClient:
                     ),
                     timeout=_CONVERSATION_TIMEOUT,
                 )
+                self._trace_message("agent_return", message, has_reply=bool(reply))
             except TimeoutError:
+                self._trace_message("agent_timeout", message)
                 # An action may already have happened. Never replay it.
                 reply = "本次处理超时，执行结果可能尚未确认，请先核实设备状态。"
                 _LOGGER.warning("Weixin conversation timed out")
@@ -684,8 +693,9 @@ class WeixinClient:
                 return
             segments = parse_reply_segments(reply)
             _LOGGER.debug("Weixin normal reply segments=%d", len(segments))
-            for seg in segments:
+            for segment_index, seg in enumerate(segments, 1):
                 if isinstance(seg, TextSegment):
+                    self._trace_message("send_start", message, segment=segment_index, kind="text")
                     await async_send_weixin_text(
                         self._hass,
                         base_url=self._base_url,
@@ -694,6 +704,7 @@ class WeixinClient:
                         context_token=resolved_context,
                         text=seg.text,
                     )
+                    self._trace_message("send_ack", message, segment=segment_index, kind="text")
                 elif isinstance(seg, ImageSegment):
                     image_bytes = await self._resolve_image(seg.source)
                     if image_bytes:
@@ -831,6 +842,36 @@ class WeixinClient:
                 await typing_task
             await self._set_typing(from_user_id, resolved_context, status=2)
 
+    def _trace_message(self, phase: str, message: dict[str, Any], **fields: Any) -> None:
+        """Temporary DEBUG-only ordering trace; never persist trace identifiers."""
+        if not _LOGGER.isEnabledFor(logging.DEBUG):
+            return
+        try:
+            def digest(value: str) -> str:
+                return hashlib.blake2s(value.encode("utf-8"), key=self._trace_key,
+                                       digest_size=12).hexdigest()
+
+            protocol_key = self._message_key(message)
+            # The queue keeps the original message object. Object identity plus
+            # keyed content distinguishes identical, independently delivered inputs.
+            identity = f"{id(message)}:{json.dumps(message, sort_keys=True, ensure_ascii=True)}"
+            trace = digest(identity)
+            sender = digest(str(message.get("from_user_id") or "").strip())
+            protocol = digest(protocol_key) if protocol_key is not None else "-"
+            meta = {}
+            if phase == "receive":
+                for key in ("create_time_ms", "create_time", "timestamp", "seq", "sequence"):
+                    value = message.get(key)
+                    if type(value) is int and 0 <= value < 10**19:
+                        meta[key] = value
+                    elif isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal():
+                        meta[key] = int(value)
+            _LOGGER.debug("Weixin order_trace phase=%s trace=%s sender=%s protocol=%s meta=%s fields=%s",
+                          phase, trace, sender, protocol, meta, fields)
+        except Exception:
+            # Diagnostics must not affect delivery, even on unexpected payloads.
+            _LOGGER.debug("Weixin order_trace unavailable phase=%s", phase)
+
     def _message_key(self, message: dict[str, Any]) -> str | None:
         sender = str(message.get("from_user_id") or "").strip()
         for field in ("message_id", "client_id"):
@@ -923,6 +964,7 @@ class WeixinClient:
             key = self._message_key(message)
             if key is not None and (key in self._seen or key in pending_keys):
                 _LOGGER.debug("Weixin duplicate message ignored")
+                self._trace_message("duplicate", message, batch=self._trace_batch)
                 continue
             self._remember_context(message)
             if key is not None:
@@ -931,12 +973,18 @@ class WeixinClient:
             query_key = self._query_text_key(message)
             if query_key is not None and query_key in open_queries:
                 _LOGGER.debug("Weixin pending read-only query coalesced")
+                self._trace_message("coalesced", message, batch=self._trace_batch)
                 continue
             entry = {"state": "queued", "msg": message}
             if query_key is not None and query_key in eligible:
                 entry["read_only"] = True
                 open_queries.add(query_key)
             self._pending.append(entry)
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                self._trace_enqueue += 1
+                self._trace_message("enqueue", message, batch=self._trace_batch,
+                                    enqueue=self._trace_enqueue, queue_pos=len(self._pending),
+                                    read_only=entry.get("read_only", False))
         self._prune_seen()
 
     @staticmethod
@@ -986,6 +1034,11 @@ class WeixinClient:
         """Stage a whole poll response; never poll past an unverified snapshot."""
         if not batch and (not new_buf or new_buf == self._sync_buf):
             return
+        self._trace_batch += 1
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            for index, message in enumerate(batch, 1):
+                self._trace_message("receive", message, batch=self._trace_batch,
+                                    index=index, batch_size=len(batch))
         arrived_open = self._open_query_keys()
         eligible = await self._classify_batch(batch, arrived_open)
         async with self._state_lock:
@@ -996,7 +1049,10 @@ class WeixinClient:
                     self._sync_buf = new_buf
                 self._enqueue_batch(batch, eligible, arrived_open)
                 await self._persist_locked()
+                _LOGGER.debug("Weixin order_trace phase=batch_committed batch=%d pending=%d",
+                              self._trace_batch, len(self._pending))
             except BaseException:
+                _LOGGER.debug("Weixin order_trace phase=batch_rollback batch=%d", self._trace_batch)
                 self._sync_buf, self._pending, self._seen, self._context_tokens = previous
                 raise
         self._dispatch_event.set()
@@ -1036,15 +1092,19 @@ class WeixinClient:
 
     async def _run_normal(self, sender: str, entry: dict[str, Any]) -> None:
         started = time.monotonic()
+        outcome = "returned"
         try:
             await asyncio.wait_for(
                 self._handle_message(entry["msg"]), timeout=_MESSAGE_TIMEOUT
             )
         except asyncio.CancelledError:
+            outcome = "cancelled"
             raise
         except TimeoutError:
+            outcome = "timeout"
             _LOGGER.warning("Weixin normal message deadline exceeded; not replaying")
         except Exception:
+            outcome = "error"
             _LOGGER.exception("Weixin message handling failed; not replaying")
         finally:
             try:
@@ -1052,6 +1112,8 @@ class WeixinClient:
             finally:
                 self._normal_tasks.pop(sender, None)
                 self._dispatch_event.set()
+                self._trace_message("complete", entry["msg"], route="normal", outcome=outcome,
+                                    elapsed_ms=int((time.monotonic() - started) * 1000))
                 _LOGGER.debug("Weixin normal completed elapsed_ms=%d", (time.monotonic() - started) * 1000)
 
     async def _try_recognize(self, message: dict[str, Any]) -> FastQuery | None:
@@ -1098,15 +1160,18 @@ class WeixinClient:
                 reply = "本地查询暂时失败，请稍后重试。"
             _LOGGER.debug("Weixin local_fast rendered elapsed_ms=%d", (time.monotonic() - started) * 1000)
             # Fast responses are plain text, never interpreted as media tags.
+            self._trace_message("send_start", entry["msg"], route="local_fast", kind="text")
             await asyncio.wait_for(
                 async_send_weixin_text(
                     self._hass, base_url=self._base_url, token=self._token,
                     to_user_id=sender, context_token=token, text=reply,
                 ), timeout=_FAST_SEND_TIMEOUT,
             )
+            self._trace_message("send_ack", entry["msg"], route="local_fast", kind="text")
         except asyncio.CancelledError:
             raise
         except Exception:
+            self._trace_message("send_or_worker_error", entry["msg"], route="local_fast")
             _LOGGER.exception("Weixin fast reply failed; not replaying")
         finally:
             # End coalescing at send acknowledgement or terminal failure,
@@ -1115,6 +1180,8 @@ class WeixinClient:
             try:
                 await self._finish_entry(entry)
             finally:
+                self._trace_message("complete", entry["msg"], route="local_fast",
+                                    elapsed_ms=int((time.monotonic() - started) * 1000))
                 _LOGGER.debug("Weixin local_fast completed elapsed_ms=%d", (time.monotonic() - started) * 1000)
 
     def _fast_done(self, task: asyncio.Task[None]) -> None:
@@ -1147,6 +1214,7 @@ class WeixinClient:
                         if await self._mark_running(entry):
                             _LOGGER.debug("Weixin dispatch route=%s pending=%d",
                                           "local_fast" if allowed else "local_fast_rejected", len(self._pending))
+                            self._trace_message("dispatch", message, route="local_fast" if allowed else "local_fast_rejected")
                             task = asyncio.create_task(self._run_fast(sender, entry, query))
                             self._fast_tasks.add(task)
                             task.add_done_callback(self._fast_done)
@@ -1155,6 +1223,7 @@ class WeixinClient:
                             and len(self._normal_tasks) < _MAX_NORMAL_TASKS):
                         if await self._mark_running(entry):
                             _LOGGER.debug("Weixin dispatch route=normal pending=%d", len(self._pending))
+                            self._trace_message("dispatch", message, route="normal")
                             self._normal_tasks[sender] = asyncio.create_task(self._run_normal(sender, entry))
                         continue
                     # Only bypass an occupied lane when strict read-only recognition succeeds.
@@ -1166,6 +1235,7 @@ class WeixinClient:
                     if query is not None:
                         if await self._mark_running(entry):
                             _LOGGER.debug("Weixin dispatch route=local_fast pending=%d", len(self._pending))
+                            self._trace_message("dispatch", message, route="local_fast")
                             task = asyncio.create_task(self._run_fast(sender, entry, query))
                             self._fast_tasks.add(task)
                             task.add_done_callback(self._fast_done)
